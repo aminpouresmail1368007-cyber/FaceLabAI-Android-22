@@ -1,59 +1,91 @@
-name: Build FACE LAB 23.2.1 APK
-
+name: Build FACE LAB 24.0 beta APK
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Unpack source
         run: unzip -q FaceLabAI_PROPLUS_23_2_1_MOBILE_UPLOAD_SOURCE.zip -d source
-
+      - name: Apply photo fix and visual studio
+        run: |
+          python3 - <<'PYTHON_PATCH'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1] if len(sys.argv)>1 else 'source/FaceLabAI_Android_23_2_1/app/src/main/assets/index.html')
+          s=p.read_text(encoding='utf-8')
+          a=s.index('function clearClinicalScan(){');b=s.index('\nfunction checkSecurity',a)
+          s=s[:a]+'''function clearClinicalScan(){state.clinicalScan=null;const p=$('#threeDPanel');if(p)p.classList.remove('clinicalMode');const tag=$('#threeDTag');if(tag)tag.textContent='PHOTO 3D • ESTIMATED DEPTH';const info=$('#clinicalScanInfo');if(info)info.textContent='';}'''+s[b:]
+          s=s.replace('async function setFace(src,opts={}){clearClinicalScan();','async function setFace(src,opts={}){clearClinicalScan();if(state.viewMode===\'3d\')setViewMode(\'front\');',1)
+          s=s.replace("localStorage.setItem('fl_morph',JSON.stringify(state.morphLevels||{}));","try{localStorage.setItem('fl_morph',JSON.stringify(state.morphLevels||{}));}catch(e){}",1)
+          s=s.replace("localStorage.removeItem('fl_morph');renderMorphs();if(opts.navigate", "try{localStorage.removeItem('fl_morph')}catch(e){}renderMorphs();if(opts.navigate",1)
+          s=s.replace('v23.2.1','v24.0 beta')
+          s=s.replace('<div id="regionbar" class="regionbar"></div>','<div id="regionbar" class="regionbar"></div><button class="action primary" style="width:100%;margin:8px 0" onclick="openVisualStudio()">استودیو تغییر فرم چهره | BEFORE / AFTER</button>',1)
+          s=s.replace('<div class="threeDTopbar">','<button style="position:absolute;z-index:20;bottom:105px;right:12px;padding:8px;border-radius:10px;background:#10383f;color:white" onclick="openCamera()">📷 عکس جدید</button><div class="threeDTopbar">',1)
+          studio=r'''
+          <style>
+          #visualStudio{position:fixed;inset:0;z-index:9999;background:#07161b;color:#e8fafa;padding:16px;overflow:auto;direction:rtl;font-family:inherit}#visualStudio[hidden]{display:none}#visualStudio button,#visualStudio select{background:#16353d;color:#e8fafa;border:1px solid #37636b;border-radius:10px;padding:11px;font-size:14px}#visualStudio canvas{display:block;width:100%;max-height:54vh;object-fit:contain;background:#03090b;border-radius:14px;touch-action:none}#visualStudio input[type=range]{width:100%;accent-color:#5ce0d4}#visualStudio .vsrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}#visualStudio small{color:#b4c9ce;line-height:1.6}
+          </style>
+          <section id="visualStudio" hidden><div class="vsrow" style="justify-content:space-between"><b>FACE LAB • Visual Studio 24</b><button onclick="closeVisualStudio()">بازگشت</button></div><div class="vsrow"><button id="vsPhoto">📷 دوربین</button><button id="vsGallery">گالری</button><button id="vsUse">عکس فعلی</button><button id="vsReset">بازنشانی</button></div><input type="file" id="vsFile" accept="image/*" hidden><input type="file" id="vsCapture" accept="image/*" capture="user" hidden><div class="vsrow"><label for="vsRegion">تغییر ظاهری</label><select id="vsRegion"><option value="lips">لب</option><option value="cheek">گونه</option><option value="chin">چانه</option><option value="jaw">خط فک</option></select></div><div id="vsStatus" style="font-size:13px;margin:6px 0">ابتدا عکس را انتخاب کنید؛ سپس روی بخش ظاهری مورد نظر در تصویر لمس کنید.</div><canvas id="vsCanvas" width="360" height="420" aria-label="مقایسه تصویری قبل و بعد"></canvas><label>شدت تغییر ظاهری <span id="vsAmountText">30%</span></label><input id="vsAmount" type="range" min="0" max="100" value="30"><label>مقایسه قبل و بعد (چپ: قبل / راست: بعد)</label><input id="vsSplit" type="range" min="0" max="100" value="50" dir="ltr"><div class="vsrow"><button id="vsBefore">قبل</button><button id="vsAfter">بعد</button><button id="vsApply">ثبت تغییر ظاهری</button><button id="vsUndo">برگشت یک تغییر</button></div><small>پیش‌نمایش دیجیتال و غیرپزشکی؛ نتیجه واقعی درمان، محل تزریق، دوز یا ایمنی را پیش‌بینی نمی‌کند. عکس در این ابزار به سرور ارسال نمی‌شود.</small></section>
+          <script>
+          (function(){
+          const $v=id=>document.getElementById(id), panel=$v('visualStudio'), c=$v('vsCanvas'), ctx=c.getContext('2d',{alpha:false});
+          let base=null, history=[], point=null, pending=0, seq=0, activeSource='';
+          const regions={lips:[.12,.06,.20,.43],cheek:[.15,.12,.19,.20],chin:[.13,.14,.12,.27],jaw:[.16,.11,.24,.13]};
+          function status(t){$v('vsStatus').textContent=t;}
+          function render(){pending=0;if(!base)return;const w=c.width,h=c.height, split=+($v('vsSplit').value)/100, src=base.data, out=ctx.createImageData(w,h), dst=out.data;
+          const list=history.slice();if(point&&+$v('vsAmount').value>0)list.push({x:point.x,y:point.y,region:$v('vsRegion').value,amount:+$v('vsAmount').value/100});
+          const configs=list.map(a=>{let r=regions[a.region];return {x:a.x*w,y:a.y*h,rx:r[0]*w,ry:r[1]*h,sx:r[2]*a.amount,sy:r[3]*a.amount};});
+          for(let y=0;y<h;y++)for(let x=0;x<w;x++){let u=x,v=y;if(x>=w*split){for(let k=configs.length-1;k>=0;k--){const a=configs[k],dx=u-a.x,dy=v-a.y,t=(dx/a.rx)**2+(dy/a.ry)**2;if(t<1){const f=(1-t)**2;u=a.x+dx/(1+a.sx*f);v=a.y+dy/(1+a.sy*f);}}}u=Math.max(0,Math.min(w-1,u));v=Math.max(0,Math.min(h-1,v));const x0=Math.floor(u),y0=Math.floor(v),x1=Math.min(w-1,x0+1),y1=Math.min(h-1,y0+1),fx=u-x0,fy=v-y0,i=(y*w+x)*4;for(let ch=0;ch<3;ch++){const q=(y0*w+x0)*4+ch,r=(y0*w+x1)*4+ch,s=(y1*w+x0)*4+ch,t=(y1*w+x1)*4+ch;dst[i+ch]=(src[q]*(1-fx)+src[r]*fx)*(1-fy)+(src[s]*(1-fx)+src[t]*fx)*fy;}dst[i+3]=255;}
+          ctx.putImageData(out,0,0);if(split>0&&split<1){ctx.fillStyle='#5ce0d4';ctx.fillRect(Math.round(w*split)-1,0,2,h);}}
+          function schedule(){if(!pending)pending=requestAnimationFrame(render);}
+          function load(src){if(!src)return;const id=++seq,im=new Image();im.onload=()=>{if(id!==seq)return;const scale=Math.min(1,640/Math.max(im.naturalWidth,im.naturalHeight));c.width=Math.max(1,Math.round(im.naturalWidth*scale));c.height=Math.max(1,Math.round(im.naturalHeight*scale));ctx.drawImage(im,0,0,c.width,c.height);base=ctx.getImageData(0,0,c.width,c.height);activeSource=src;history=[];point=null;$v('vsSplit').value=50;status('عکس دریافت شد. روی ناحیه ظاهری مورد نظر لمس کنید. سمت راست پس از تغییر است.');schedule();};im.onerror=()=>status('خواندن عکس انجام نشد؛ دوباره از گالری انتخاب کنید.');im.src=src;}
+          window.openVisualStudio=function(){panel.hidden=false;const im=document.getElementById('faceImg');if(im&&im.src&&(!base||activeSource!==im.src)&&typeof state!=='undefined'&&state.photoMode)load(im.src);};
+          window.closeVisualStudio=function(){panel.hidden=true;};
+          $v('vsUse').onclick=()=>load(document.getElementById('faceImg').src);
+          $v('vsPhoto').onclick=()=>$v('vsCapture').click();$v('vsGallery').onclick=()=>$v('vsFile').click();
+          for(const id of ['vsFile','vsCapture'])$v(id).onchange=e=>{const f=e.target.files[0];if(!f)return;const fr=new FileReader();fr.onload=()=>load(fr.result);fr.onerror=()=>status('خواندن فایل ممکن نبود.');fr.readAsDataURL(f);e.target.value='';};
+          c.addEventListener('pointerup',e=>{if(!base)return;const r=c.getBoundingClientRect(),scale=Math.min(r.width/c.width,r.height/c.height),w=c.width*scale,h=c.height*scale;let x=(e.clientX-r.left-(r.width-w)/2)/w,y=(e.clientY-r.top-(r.height-h)/2)/h;if(x<0||x>1||y<0||y>1)return;point={x,y};$v('vsSplit').value=0;status('پیش‌نمایش موقت؛ برای نگه‌داشتن تغییر، ثبت را بزنید.');schedule();});
+          $v('vsAmount').oninput=()=>{$v('vsAmountText').textContent=$v('vsAmount').value+'%';schedule();};$v('vsRegion').onchange=()=>{point=null;schedule();status('ناحیه ظاهری جدید را روی عکس انتخاب کنید.');};$v('vsSplit').oninput=schedule;$v('vsBefore').onclick=()=>{$v('vsSplit').value=100;schedule();};$v('vsAfter').onclick=()=>{$v('vsSplit').value=0;schedule();};
+          $v('vsApply').onclick=()=>{if(!base||!point)return;if(history.length>=12){status('حداکثر ۱۲ تغییر؛ یک تغییر را برگردانید.');return;}history.push({x:point.x,y:point.y,region:$v('vsRegion').value,amount:+$v('vsAmount').value/100});point=null;status('تغییر ظاهری ثبت شد. می‌توانید ناحیه دیگری را انتخاب کنید.');schedule();};$v('vsUndo').onclick=()=>{point=null;history.pop();schedule();};$v('vsReset').onclick=()=>{point=null;history=[];$v('vsSplit').value=50;schedule();};
+          })();
+          </script>
+          '''
+          assert '</body>' in s
+          s=s.replace('</body>',studio+'\n</body>',1)
+          p.write_text(s,encoding='utf-8')
+          PYTHON_PATCH
       - name: Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-
       - name: Prepare Android SDK
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)
           fi
-
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-
-          "$SDKMANAGER" \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - name: Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-
       - name: Build APK
         working-directory: source/FaceLabAI_Android_23_2_1
         run: gradle :app:assembleDebug --no-daemon
-
       - name: Rename APK
-        run: |
-          cp source/FaceLabAI_Android_23_2_1/app/build/outputs/apk/debug/app-debug.apk \
-          FACE-LAB-PROPLUS-23.2.1-CAMERA-PERSISTENCE-FIX.apk
-
+        run: cp source/FaceLabAI_Android_23_2_1/app/build/outputs/apk/debug/app-debug.apk FACE-LAB-PROPLUS-24.0-BETA-VISUAL-STUDIO.apk
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FACE-LAB-PROPLUS-23.2.1-CAMERA-PERSISTENCE-FIX
-          path: FACE-LAB-PROPLUS-23.2.1-CAMERA-PERSISTENCE-FIX.apk
+          name: FACE-LAB-PROPLUS-24.0-BETA-VISUAL-STUDIO
+          path: FACE-LAB-PROPLUS-24.0-BETA-VISUAL-STUDIO.apk
           if-no-files-found: error
