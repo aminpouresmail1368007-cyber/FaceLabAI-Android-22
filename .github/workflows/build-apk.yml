@@ -1,8 +1,16 @@
-name: Build FACE LAB 24.1 beta APK
+name: Build FACE LAB 24.1 Market Release
 on:
   push:
     branches: [main]
+    paths:
+      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
+    inputs:
+      version_code:
+        description: 'Integer greater than the highest store versionCode'
+        required: false
+        default: '2410'
+        type: string
 permissions:
   contents: read
 jobs:
@@ -190,14 +198,83 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-      - name: Build APK
+      - name: Set marketplace application identity
+        env:
+          MARKET_PACKAGE: com.facelab.ai
+          MARKET_VERSION: ${{ inputs.version_code || '2410' }}
+        run: |
+          python3 - <<'PYTHON_IDENTITY'
+          import os, re
+          from pathlib import Path
+          package=os.environ['MARKET_PACKAGE'].strip()
+          version=os.environ['MARKET_VERSION'].strip()
+          assert re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+',package), 'Invalid application ID'
+          assert not package.endswith('.test'), 'Use the actual existing market package, not the debug test ID'
+          assert re.fullmatch(r'[0-9]+',version) and 2321<int(version)<=2100000000, 'versionCode must be greater than 2321 and no greater than 2100000000'
+          p=Path('source/FaceLabAI_Android_23_2_1/app/build.gradle')
+          s=p.read_text()
+          for name, value in [('applicationId', '"'+package+'"'), ('versionCode',version), ('versionName','"24.1"')]:
+              pattern=r'(?m)^(\s*'+name+r'\s*(?:=\s*)?)[^\r\n]+$'
+              s,n=re.subn(pattern,lambda m:m.group(1)+value,s,count=1)
+              assert n==1, 'Expected Gradle property not found: '+name
+          p.write_text(s)
+          print('Marketplace application ID:',package,'versionCode:',version)
+          PYTHON_IDENTITY
+      - name: Build release APK (unsigned)
         working-directory: source/FaceLabAI_Android_23_2_1
-        run: gradle :app:assembleDebug --no-daemon
-      - name: Rename APK
-        run: cp source/FaceLabAI_Android_23_2_1/app/build/outputs/apk/debug/app-debug.apk FACE-LAB-PROPLUS-24.1-BETA-ACADEMY-STUDIO.apk
-      - name: Upload APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: Validate release output
+        env:
+          MARKET_PACKAGE: com.facelab.ai
+          MARKET_VERSION: ${{ inputs.version_code || '2410' }}
+        run: |
+          set -euo pipefail
+          APK="$(find source/FaceLabAI_Android_23_2_1/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)"
+          test -n "$APK"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          "$AAPT" dump badging "$APK" > release-metadata.txt
+          grep -F "package: name='$MARKET_PACKAGE' versionCode='$MARKET_VERSION' versionName='24.1'" release-metadata.txt
+          if grep -q '^application-debuggable' release-metadata.txt; then echo 'Debuggable APK rejected'; exit 1; fi
+          if "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$APK" >/dev/null 2>&1; then echo 'Unexpected signature: must sign with the original market key'; exit 1; fi
+          cp "$APK" FACE-LAB-24.1-MARKET-UNSIGNED.apk
+      - name: Sign release if original signing credentials are configured
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.FACELAB_RELEASE_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.FACELAB_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FACELAB_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FACELAB_RELEASE_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.FACELAB_ORIGINAL_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ] || [ -z "$EXPECTED_CERT" ]; then
+            echo 'Original signing credentials or expected certificate fingerprint not configured; unsigned APK only.'
+            exit 0
+          fi
+          umask 077
+          KEY="$RUNNER_TEMP/facelab-release.jks"
+          ALIGNED="$RUNNER_TEMP/facelab-aligned.apk"
+          trap 'rm -f "$KEY" "$ALIGNED"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEY"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/zipalign" -P 16 -f 4 FACE-LAB-24.1-MARKET-UNSIGNED.apk "$ALIGNED"
+          "$BT/apksigner" sign --ks "$KEY" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out FACE-LAB-24.1-MARKET-SIGNED.apk "$ALIGNED"
+          "$BT/apksigner" verify --verbose --print-certs FACE-LAB-24.1-MARKET-SIGNED.apk > release-signature.txt
+          ACTUAL=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' release-signature.txt | head -n 1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          EXPECTED=$(printf '%s' "$EXPECTED_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [ -z "$ACTUAL" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            rm -f FACE-LAB-24.1-MARKET-SIGNED.apk
+            echo 'Original certificate mismatch; refusing to publish signed APK.'
+            exit 1
+          fi
+          "$BT/zipalign" -c -P 16 4 FACE-LAB-24.1-MARKET-SIGNED.apk
+      - name: Upload release output
         uses: actions/upload-artifact@v4
         with:
-          name: FACE-LAB-PROPLUS-24.1-BETA-ACADEMY-STUDIO
-          path: FACE-LAB-PROPLUS-24.1-BETA-ACADEMY-STUDIO.apk
+          name: FACE-LAB-24.1-MARKET-RELEASE
+          path: |
+            FACE-LAB-24.1-MARKET-UNSIGNED.apk
+            FACE-LAB-24.1-MARKET-SIGNED.apk
+            release-signature.txt
+            release-metadata.txt
           if-no-files-found: error
