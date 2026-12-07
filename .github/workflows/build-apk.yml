@@ -1,4 +1,4 @@
-name: Build FACE LAB 24.0 beta APK
+name: Build FACE LAB 24.1 beta APK
 on:
   push:
     branches: [main]
@@ -61,6 +61,118 @@ jobs:
           s=s.replace('</body>',studio+'\n</body>',1)
           p.write_text(s,encoding='utf-8')
           PYTHON_PATCH
+      - name: Apply 24.1 quality and education improvements
+        run: |
+          python3 - <<'PYTHON_PATCH_241'
+          from pathlib import Path
+          import sys,json
+          p=Path(sys.argv[1] if len(sys.argv)>1 else 'source/FaceLabAI_Android_23_2_1/app/src/main/assets/index.html')
+          s=p.read_text(encoding='utf-8')
+          def rep(a,b):
+           global s
+           assert a in s,a[:100]
+           s=s.replace(a,b,1)
+          # Unique completion, migrate only independently verified quiz records (old sequential total is unreliable).
+          rep('function hideSplash(){', '''const readLessons=(()=>{try{const x=JSON.parse(localStorage.getItem('fl_read_v2')||'[]');return new Set(Array.isArray(x)?x.filter(i=>Number.isInteger(i)&&i>=0&&i<lessons.length):[])}catch(e){return new Set()}})();state.lessons=readLessons.size;
+          function hideSplash(){''')
+          s=s.replace('i<state.lessons','readLessons.has(i)')
+          rep("state.lessons=Math.max(state.lessons,i+1);localStorage.setItem('fl_lessons',state.lessons);","readLessons.add(i);state.lessons=readLessons.size;try{localStorage.setItem('fl_read_v2',JSON.stringify([...readLessons]));}catch(e){}")
+          rep('function resetAll(){','function resetAll(){readLessons.clear();localStorage.removeItem(\'fl_read_v2\');if(window.clearVisualStudio)clearVisualStudio();clearClinicalScan();')
+          # No persistent sensitive photo by default. Previous auto-saved photo is discarded rather than restored.
+          rep("function restoreSavedFace(){try{const saved=localStorage.getItem('fl_last_photo');if(saved&&saved.startsWith('data:image/'))setFace(saved,{persist:false,navigate:false,toast:false});}catch(_){}}", "function restoreSavedFace(){try{localStorage.removeItem('fl_last_photo');}catch(_){}}")
+          rep("if(opts.persist!==false){try{localStorage.setItem('fl_last_photo',normalized)}catch(_){}}", "try{localStorage.removeItem('fl_last_photo')}catch(_){}")
+          rep("window.FaceLabNativePhoto=function(data){setFace(data,{persist:true,navigate:true,toast:true});return 'accepted';};", "window.FaceLabNativePhoto=function(data){setFace(data,{persist:false,navigate:true,toast:true}).then(()=>{if(window.receiveStudioPhoto)receiveStudioPhoto();});return 'accepted';};")
+          rep("if(opts.toast!==false)showToast('عکس داخل FACE LAB ذخیره شد؛ Face Lock و 3D در حال آماده‌سازی است','ok');", "if(opts.toast!==false&&state.mapStatus!=='failed')showToast('عکس در جلسه فعلی دریافت شد؛ Face Lock در حال آماده‌سازی است','ok');")
+          # Suppress deceptive individualized score and patient-specific needle targets.
+          rep('function renderVisualNeed(){','function renderVisualNeed(){const g=$(\'#visualNeedGrid\'),t=$(\'#visualNeedSelected\');if(g)g.innerHTML=\'\';if(t)t.textContent=\'شدت تغییر ظاهری را فقط در استودیوی پیش‌نمایش، بر اساس ترجیح فرد تنظیم کنید؛ برنامه نیاز به درمان را ارزیابی نمی‌کند.\';return;')
+          rep('function injectNow(){','function injectNow(){if(state.photoMode){openVisualStudio();return;}')
+          rep('function renderZones(){','function renderZones(){if(state.photoMode){const h=$(\'#zones\');if(h)h.innerHTML=\'\';setOverlayReady(false);return;}')
+          rep('function setSyringeDefault(){','function setSyringeDefault(){if(state.photoMode){setOverlayReady(false);return;}')
+          # The existing switches only alter guide opacity, not anatomical layers: label their real behavior.
+          rep('function toggleLayer(btn,name){',"function toggleLayer(btn,name){if(name!=='skin'){showToast('این لایه آناتومیک در نسخه فعلی موجود نیست؛ درس مرتبط را در آکادمی مرور کنید.','bad');return;}")
+          # Better back handling + clear photo action.
+          rep("window.FaceLab={handleAndroidBack(){", "window.FaceLab={handleAndroidBack(){const vs=document.getElementById('visualStudio');if(vs&&!vs.hidden){closeVisualStudio();return'handled';}")
+          rep("$v('vsPhoto').onclick=()=>$v('vsCapture').click();", "$v('vsPhoto').onclick=()=>{if(window.AndroidBridge&&AndroidBridge.openFrontCamera){try{AndroidBridge.openFrontCamera();return}catch(e){}}$v('vsCapture').click();};")
+          rep('window.closeVisualStudio=function(){panel.hidden=true;};', '''window.closeVisualStudio=function(){panel.hidden=true;};
+          window.receiveStudioPhoto=function(){if(!panel.hidden&&state.photoMode){const im=document.getElementById('faceImg');if(im&&im.src)load(im.src);}};
+          window.clearVisualStudio=function(){seq++;base=null;history=[];point=null;activeSource='';ctx.clearRect(0,0,c.width,c.height);status('عکس استودیو پاک شد.');};''')
+          rep('<button id="vsReset">بازنشانی</button>', '<button id="vsReset">بازنشانی</button><button onclick="clearVisualStudio()">حذف عکس استودیو</button>')
+          # Make preview status unmistakable and do not claim data retention properties of native camera.
+          s=s.replace('عکس در این ابزار به سرور ارسال نمی‌شود.','این ابزار تصویر را در حافظه جلسه پردازش می‌کند. از عکس مراجعه‌کننده فقط با رضایت استفاده کنید.')
+          # Add dedicated learning material, original text, targeted references.
+          new=[
+          ('راهنمای کار با FACE LAB','دریافت عکس و رفع خطا','از گالری یک عکس آزمایشی انتخاب کنید. اگر مجوز دوربین رد شده، آن را در تنظیمات Android بررسی کنید. اگر Face Lock شکست خورد، می‌توانید استودیوی تغییر ظاهری را بدون قفل نقاط باز کنید.','یک عکس نمونه را باز کنید و سپس آن را حذف کنید.','اگر Face Lock شکست خورد چه کار کنیم؟',['باز کردن استودیوی ظاهری یا تکرار عکس','فرض کنیم نقاط دقیق هستند','تزریق بر اساس عکس'],0,'قفل ناموفق به معنی نقاط تأییدشده نیست.'),
+          ('راهنمای کار با FACE LAB','مقایسه قبل و بعد در استودیو','استودیو یک تغییر هندسی محلی روی تصویر ایجاد می‌کند. درصد شدت صرفاً پارامتر گرافیکی است و رابطه اثبات‌شده‌ای با مقدار ماده یا نتیجه درمان ندارد.','یک تغییر ملایم بسازید، قبل و بعد را مقایسه و تغییر را برگردانید.','درصد شدت نشان‌دهنده چیست؟',['دوز','پارامتر تصویری','احتمال موفقیت درمان'],1,'این عدد هیچ واحد پزشکی ندارد.'),
+          ('راهنمای کار با FACE LAB','تفاوت مدل سه‌بعدی و اسکن عمق','نمای بازسازی‌شده از عکس، قسمت‌های دیده‌نشده صورت را با تقریب نمایش می‌دهد. اسکن عمق به سخت‌افزار سازگار وابسته است و در این برنامه اعتبارسنجی بالینی ندارد.','در یک تصویر نمونه سه نما را مقایسه کنید.','آیا مدل تک‌عکس اندازه‌گیری بالینی است؟',['بله','فقط در نمای نیم‌رخ','خیر'],2,'بازسازی بصری با اندازه‌گیری معتبر متفاوت است.'),
+          ('عکاسی و مستندسازی','کنترل نور، فاصله و حالت چهره','برای مقایسه، شرایط ثبت عکس را تا حد امکان یکسان نگه دارید. از فیلترهای زیبایی و تغییر کادر بین دو تصویر پرهیز کنید.','دو عکس نمونه با نور متفاوت را از نظر سوگیری مقایسه کنید.','کدام عامل مقایسه را مخدوش می‌کند؟',['نور متفاوت','پس‌زمینه ثابت','فاصله ثابت'],0,'نور متفاوت می‌تواند ظاهر بافت و حجم را تغییر دهد.'),
+          ('عکاسی و مستندسازی','رضایت برای عکس و انتشار','رضایت برای ثبت تصویر و اجازه انتشار عمومی دو موضوع متفاوت‌اند. هدف استفاده، دسترسی و مدت نگهداری را روشن کنید و از تصاویر قابل‌شناسایی حفاظت کنید.','برای عکس آزمایشی، هدف استفاده و زمان حذف را مشخص کنید.','آیا رضایت برای عکس همیشه اجازه انتشار است؟',['بله','خیر','اگر تصویر زیبا باشد'],1,'انتشار نیازمند اجازه متناسب با همان کاربرد است.'),
+          ('عکاسی و مستندسازی','تمایز تصویر واقعی و پیش‌نمایش','روی هر پیش‌نمایش دیجیتال باید ماهیت شبیه‌سازی روشن باشد. تصاویر واقعی پیگیری را جدا از تصویر تغییر‌یافته ثبت کنید.','برای یک تصویر فرضی برچسب «شبیه‌سازی دیجیتال» بنویسید.','پیش‌نمایش دیجیتال چه چیزی را اثبات می‌کند؟',['اثربخشی درمان','ماندگاری نتیجه','هیچ‌یک'],2,'پیش‌نمایش سند نتیجه واقعی نیست.'),
+          ('ایمنی و ارتباط حرفه‌ای','عوارض جدی فیلر','علائم نگران‌کننده پس از اقدام زیبایی مانند درد غیرعادی، تغییر رنگ پوست، اختلال دید یا علامت عصبی جدید نیازمند ارزیابی فوری پزشکی‌اند. برنامه برای تشخیص یا درمان عارضه طراحی نشده است.','در یک کیس فرضی علامت هشدار را از هدف زیبایی جدا کنید.','اختلال ناگهانی دید چه اهمیتی دارد؟',['نیاز به ارزیابی فوری','نشانه موفقیت','فقط مشکل عکس'],0,'اختلال دید می‌تواند علامت یک عارضه جدی باشد.'),
+          ('ایمنی و ارتباط حرفه‌ای','اصالت فرآورده و زنجیره تأمین','فرآورده‌های فاقد منشأ معتبر یا تقلبی می‌توانند خطرناک باشند. اطلاعات و مجوز فرآورده را باید فرد واجد صلاحیت از منابع رسمی محل فعالیت بررسی کند.','در یک سناریو، فرآورده با منشأ نامشخص را به عنوان مانع ادامه ثبت کنید.','با فرآورده مشکوک چه کنیم؟',['استفاده آزمایشی','عدم استفاده تا بررسی معتبر','تغییر ظاهر بسته'],1,'منشأ نامطمئن یک مشکل ایمنی است.'),
+          ('ایمنی و ارتباط حرفه‌ای','هشدارهای سم بوتولینوم','اختلال بلع، تنفس یا ضعف غیرعادی پس از دریافت فرآورده بوتولینوم از علائم نیازمند توجه فوری پزشکی است. این درس هیچ توصیه‌ای برای دوز یا اجرای تزریق ارائه نمی‌کند.','در سناریوی آموزشی، نیاز به ارزیابی فوری را مشخص کنید.','اختلال تنفس پس از دریافت فرآورده چه اقدامی می‌طلبد؟',['مقایسه عکس','صبر تا جلسه بعد','مراقبت پزشکی فوری'],2,'اختلال تنفس یک هشدار اورژانسی است.'),
+          ('ایمنی و ارتباط حرفه‌ای','گفت‌وگو درباره انتظارات','ترجیحات شخص را بدون تحمیل استاندارد زیبایی یا امتیازدهی به چهره بشنوید. نتیجه، دوام و خطرات واقعی باید جدا از شبیه‌سازی بیان شوند.','تفاوت میان هدف ظاهری و تضمین نتیجه را توضیح دهید.','آیا برنامه باید نیاز به درمان تعیین کند؟',['خیر','بله بر اساس تقارن','بله بر اساس سن'],0,'شبیه‌ساز ابزار گفت‌وگو است نه تجویز.'),
+          ('کاربرد و کیفیت','ثبت خطا و بازبینی تجربه کاربر','خطاها را با نسخه برنامه، مدل دستگاه، مسیر ورود و پیام خطا ثبت کنید؛ تصویر قابل‌شناسایی یا اطلاعات شخصی را بدون اجازه به گزارش ضمیمه نکنید.','یک گزارش خطای فرضی بدون عکس شخصی تهیه کنید.','کدام گزارش مناسب‌تر است؟',['عکس بیمار بدون رضایت','نسخه، دستگاه و مراحل تکرار','فقط نام مراجعه‌کننده'],1,'گزارش فنی کمینه برای بازتولید خطا مناسب است.'),
+          ('کاربرد و کیفیت','ارزیابی نتیجه و محدودیت ابزار','مقایسه واقعی به مستندسازی استاندارد و ارزیابی متخصص وابسته است. خروجی پیش‌نمایش را از عکس واقعی جدا کنید و نتیجه آن را به عنوان شاهد درمان ارائه نکنید.','یک نمونه گزارش تفکیک مشاهده و شبیه‌سازی آماده کنید.','کدام ادعا معتبر نیست؟',['عکس نمونه است','تصویر دیجیتال تغییر کرده','نتیجه واقعی تضمین شده'],2,'نتیجه بالینی را نمی‌توان از این ابزار تضمین کرد.')]
+          refs=['FDA – Dermal Fillers: https://www.fda.gov/medical-devices/aesthetic-cosmetic-devices/dermal-fillers-soft-tissue-fillers','CDC – Botulinum toxin safety: https://www.cdc.gov/botulism/prevention/botulinum-toxin-injections.html','Picture Perfect (2024), DOI: 10.1093/asjof/ojae012']
+          lessons=[dict(chapter='فصل '+str(9+['راهنمای کار با FACE LAB','عکاسی و مستندسازی','ایمنی و ارتباط حرفه‌ای','کاربرد و کیفیت'].index(ch))+' • '+ch,title=t,summary=su,practice=pr,quiz=dict(q=q,o=o,a=a,why=w)) for ch,t,su,pr,q,o,a,w in new]
+          rep('const cases=[','lessons.push(...'+json.dumps(lessons,ensure_ascii=False)+');\nconst cases=[')
+          # Add distinct detail to original lessons rather than repeating generic observations.
+          details=['محور صورت را در تصویر روبه‌رو بررسی کنید؛ اختلاف ارتفاع را از اثر زاویه سر جدا کنید.','در جلسات جداگانه شرایط عکاسی و زمان را ثبت کنید.','تغییر پوستی و تغییر حجم لزوماً علت واحد ندارند.','استخوان چارچوب ظاهری است؛ از تصویر تک‌نما نمی‌توان ابعاد واقعی استخراج کرد.','درک نقش بافت‌های چربی و اتصال آن‌ها مفهومی است؛ برنامه نقشه دقیق بافت فرد را ندارد.','حرکت صورت می‌تواند خطی را ایجاد کند که در استراحت دیده نمی‌شود.','تنوع عروق میان افراد مانع تبدیل تصویر معمولی به نقشه عروقی معتبر است.','تغییر جدید حسی یا حرکتی نیازمند بررسی حرفه‌ای است.','ویژگی مکانیکی مواد به شرایط آزمون وابسته است و به تنهایی نتیجه را تعیین نمی‌کند.','تفاوت شیمیایی ماده را از ادعاهای تبلیغاتی تفکیک کنید.','اثر دارویی و زمان پاسخ متغیر است؛ تصویر ثابت پاسخ عضله را پیش‌بینی نمی‌کند.','اثر تدریجی با تغییر تصویری فوری یکسان نیست.','نور و فیلتر می‌توانند ارزیابی بافت سطحی پوست را منحرف کنند.','تصمیم مناسب بودن درمان مستلزم شرح حال و ارزیابی فرد واجد صلاحیت است.','به جای امتیاز زیبایی، هدف خود فرد را به زبان قابل فهم ثبت کنید.','اصول کنترل عفونت به محیط و پروتکل معتبر وابسته است.','در صورت علامت هشدار، تمرین را متوقف و ضرورت ارزیابی فوری را تشخیص دهید.','اختلال دید یا علامت عصبی جدید نیازمند اقدام اورژانسی است.','زمان شروع علائم و سیر آنها مهم است؛ تشخیص از عکس کافی نیست.','اولویت‌ها باید ترجیح فرد را منعکس کنند نه یک استاندارد تحمیلی.','هدف مشابه برای دو فرد لزوماً مناسب نیست.','تصویر دیجیتال را با نتیجه واقعی اشتباه نگیرید.','ثبت هدف و رضایت برای هر کاربرد عکس اهمیت دارد.','منبع ادعا، نوع مطالعه و محدودیت نتیجه را بررسی کنید.','شاخص را با صورت و مخرج روشن تعریف کنید.','در سناریو ابتدا یافته و محدودیت داده را ثبت کنید و سپس هدف را بیان کنید.']
+          rep('function openLesson(i){','const originalLessonDetails='+json.dumps(details,ensure_ascii=False)+';\nfunction openLesson(i){')
+          rep('<h3>چارچوب مشاهده</h3><ul>','<h3>نکته کاربردی</h3><p>${originalLessonDetails[i]||l.summary}</p><h3>چارچوب مشاهده</h3><ul>')
+          rep('<div id="academyList"></div>','<div style="padding:12px;margin:10px 0;border:1px solid #35616b;border-radius:12px;font-size:12px;line-height:1.9">منابع منتخب آموزش ایمنی و مستندسازی:<br>'+ '<br>'.join(refs)+'</div><div id="academyList"></div>')
+          s=s.replace('v24.0 beta','v24.1 beta').replace('Visual Studio 24','Visual Studio 24.1')
+          p.write_text(s,encoding='utf-8')
+          print('24.1 patch applied')
+          # Additional repair: use shared photo intake for both studio and main view.
+          s=p.read_text(encoding='utf-8')
+          rep("if(opts.toast!==false&&state.mapStatus!=='failed')", "if(window.receiveStudioPhoto)receiveStudioPhoto();if(opts.toast!==false&&state.mapStatus!=='failed')")
+          rep("setFace(data,{persist:false,navigate:true,toast:true}).then(()=>{if(window.receiveStudioPhoto)receiveStudioPhoto();});", "setFace(data,{persist:false,navigate:true,toast:true});")
+          rep("setFace(url,{persist:true,navigate:true,toast:true})", "setFace(url,{persist:false,navigate:true,toast:true})")
+          rep("fr.onload=()=>load(fr.result);", "fr.onload=()=>setFace(fr.result,{persist:false,navigate:false,toast:false});")
+          rep("window.openVisualStudio=function(){panel.hidden=false;", "window.openVisualStudio=function(){panel.hidden=false;")
+          # independent photo deletion, preserve learning record
+          rep('function openCamera(){', '''function clearSessionPhoto(){if(state.viewMode==='3d')setViewMode('front');if(window.clearVisualStudio)clearVisualStudio();clearClinicalScan();state.photoMode=false;state.faceMap=null;state.pendingFaceMap=null;state.faceBox=null;state.mapStatus='idle';state.photoQuality=null;state.mapVerified=false;state.qaMode=false;state.morphLevels={};state.before=false;try{localStorage.removeItem('fl_last_photo');localStorage.removeItem('fl_morph')}catch(e){}const stage=$('#stage');if(stage)stage.classList.remove('photoFast');for(const id of ['faceImg','deformFace','beforeImg','afterImg']){const el=document.getElementById(id);if(el)el.src='sim_face.png';}for(const id of ['dynamicMap','effects']){const el=document.getElementById(id);if(el)el.innerHTML='';}const badge=$('#faceMapBadge');if(badge){badge.className='faceMapBadge';badge.textContent='MODEL MODE';}renderZones();renderMorphs();updateQualityCard('تصویر جلسه پاک شد؛ سوابق یادگیری باقی ماند.');renderVisualNeed();refresh3DTexture();showToast('عکس جلسه حذف شد','ok');}
+          function openCamera(){''')
+          rep('<button onclick="clearVisualStudio()">حذف عکس استودیو</button>', '<button onclick="clearSessionPhoto()">حذف عکس جلسه</button>')
+          rep('id="regionbar" class="regionbar"></div>', 'id="regionbar" class="regionbar"></div><button class="action" style="width:100%;margin:4px 0" onclick="clearSessionPhoto()">حذف عکس جلسه (بدون حذف پیشرفت آموزش)</button>')
+          # Disable misleading layer controls, leave a functional simple overlay.
+          a=s.index('<aside class="layerPanel">');b=s.index('</aside>',a)+len('</aside>')
+          s=s[:a]+'''<aside class="layerPanel"><h4>نمای آموزشی</h4><button class="layerBtn active" onclick="toggleLayer(this,'skin')">راهنمای سطحی</button><button class="layerBtn" onclick="go('academy')">مطالعه آناتومی</button></aside>'''+s[b:]
+          rep('Personalized Visual Balance','Visual Preview')
+          rep('SIMULATION INDEX','NON-CLINICAL')
+          s=s.replace('Face Lock دقیق فعال است؛ هدف هر ناحیه از نقاط واقعی همین عکس ساخته می‌شود.','نقاط سطحی تصویر شناسایی شدند؛ این نقاط محل تزریق یا نقشه عروق نیستند.')
+          s=s.replace('PHOTO VERIFIED','PHOTO CHECKED').replace('EXACT FACE LOCK •','ESTIMATED FACE LANDMARKS •')
+          s=s.replace('Picture Perfect (2024), DOI: 10.1093/asjof/ojae012','Photodocumentation in oculoplastic surgery: an up-to-date overview (2025) – https://pmc.ncbi.nlm.nih.gov/articles/PMC11826790/')
+          # academy search and unread filter
+          rep('<div id="academyList"></div>', '<label style="display:block;margin:10px 0">جست‌وجوی درس <input id="academyFilter" type="search" placeholder="عنوان یا موضوع" style="width:100%;padding:12px;background:#10252c;color:white;border:1px solid #39616c;border-radius:10px" oninput="renderAcademy()"></label><label><input id="academyUnread" type="checkbox" onchange="renderAcademy()"> فقط درس‌های مطالعه‌نشده</label><div id="academyList"></div>')
+          rep('lessons.forEach((l,i)=>{if(l.chapter!==last)', "lessons.forEach((l,i)=>{const q=($('#academyFilter')?.value||'').trim().toLowerCase();if(q&&!(l.title+' '+l.summary+' '+l.chapter).toLowerCase().includes(q))return;if($('#academyUnread')?.checked&&readLessons.has(i))return;if(l.chapter!==last)")
+          # Video local playback and still-frame preview (not video morph or clinical 3D scan).
+          rep('<button id="vsGallery">گالری</button>', '<button id="vsGallery">گالری</button><button id="vsVideoPick">انتخاب فیلم</button><button id="vsVideoCapture">ضبط فیلم</button>')
+          rep('<canvas id="vsCanvas"', '''<div id="vsVideoBox" hidden><video id="vsVideo" controls playsinline preload="metadata" style="width:100%;max-height:42vh;background:#000"></video><div class="vsrow"><button id="vsFrame">انتخاب همین فریم برای پیش‌نمایش</button><button id="vsVideoClose">حذف فیلم</button></div><small>فیلم فقط برای مرور و انتخاب یک فریم است؛ تغییر زنده ویدئو یا اسکن عمق انجام نمی‌شود.</small></div><input id="vsVideoFile" type="file" accept="video/*" hidden><input id="vsVideoRecord" type="file" accept="video/*" capture="user" hidden><canvas id="vsCanvas"''')
+          rep("let base=null, history=[], point=null, pending=0, seq=0, activeSource='';", "let base=null, history=[], point=null, pending=0, seq=0, activeSource='', videoUrl='';")
+          rep('window.closeVisualStudio=function(){panel.hidden=true;};','window.closeVisualStudio=function(){panel.hidden=true;$v(\'vsVideo\').pause();};')
+          rep('window.clearVisualStudio=function(){seq++;','window.clearVisualStudio=function(){clearVideo();seq++;')
+          rep("$v('vsUse').onclick=", '''function clearVideo(){const v=$v('vsVideo');v.pause();v.removeAttribute('src');v.load();if(videoUrl)URL.revokeObjectURL(videoUrl);videoUrl='';$v('vsVideoBox').hidden=true;}
+          $v('vsVideoPick').onclick=()=>$v('vsVideoFile').click();$v('vsVideoCapture').onclick=()=>$v('vsVideoRecord').click();$v('vsVideoClose').onclick=clearVideo;
+          for(const id of ['vsVideoFile','vsVideoRecord'])$v(id).onchange=e=>{const f=e.target.files[0];if(!f)return;clearVideo();videoUrl=URL.createObjectURL(f);const v=$v('vsVideo');v.src=videoUrl;$v('vsVideoBox').hidden=false;v.onerror=()=>status('فرمت فیلم پشتیبانی نشد؛ یک MP4 معمولی انتخاب کنید.');status('فیلم را پخش و روی فریم دلخواه متوقف کنید.');e.target.value='';};
+          $v('vsFrame').onclick=()=>{const v=$v('vsVideo');if(v.readyState<2||!v.videoWidth){status('هنوز فریم قابل خواندن نیست.');return;}v.pause();const t=document.createElement('canvas'),k=Math.min(1,1280/Math.max(v.videoWidth,v.videoHeight));t.width=Math.round(v.videoWidth*k);t.height=Math.round(v.videoHeight*k);try{t.getContext('2d').drawImage(v,0,0,t.width,t.height);setFace(t.toDataURL('image/jpeg',.9),{persist:false,navigate:false,toast:false});}catch(e){status('خواندن فریم ممکن نشد.');}};
+          $v('vsUse').onclick=''')
+          # make before/after labeling explicit
+          rep('<label>مقایسه قبل و بعد (چپ: قبل / راست: بعد)</label>', '<label>مقایسه: چپ تصویر اصلی | راست شبیه‌سازی دیجیتال</label>')
+          # On failed decoding preserve current valid image status rather than silently claiming success.
+          rep("}catch(e){faceLockFailure('image-normalize-failed');}","}catch(e){faceLockFailure('image-normalize-failed');showToast('خواندن تصویر ناموفق بود؛ فایل دیگری انتخاب کنید','bad');return;}")
+          # No claim of clinical scan quality.
+          s=s.replace('Aesthetic Specialist Academy • v24.1 beta','Aesthetic Visual Education • v24.1 beta')
+          p.write_text(s,encoding='utf-8')
+          print('24.1 additional changes applied')
+          s=p.read_text(encoding='utf-8')
+          rep("if(steps[1])steps[1].classList.add(state.faceMap?'done':(state.photoMode?'current':''));","if(steps[1]&&(state.faceMap||state.photoMode))steps[1].classList.add(state.faceMap?'done':'current');")
+          rep("if(steps[3])steps[3].classList.add(morphTotal()>0?'done':(state.photoMode?'current':''));","if(steps[3]&&(morphTotal()>0||state.photoMode))steps[3].classList.add(morphTotal()>0?'done':'current');")
+          rep("function toggleQAMode(){", "function toggleQAMode(){if(state.photoMode){showToast('نقاط سطحی برای تعیین محل تزریق یا تأیید دقت بالینی معتبر نیستند.','bad');return;}")
+          s=s.replace('عکس شخصی آماده است؛ برای تایید بیشتر، تست دقت را شروع کن و سه بار روی ناحیه سبز ثبت موفق بزن.','عکس شخصی برای پیش‌نمایش ظاهری آماده است؛ استودیوی قبل و بعد را باز کنید.')
+          p.write_text(s,encoding='utf-8')
+          PYTHON_PATCH_241
       - name: Java 17
         uses: actions/setup-java@v5
         with:
@@ -82,10 +194,10 @@ jobs:
         working-directory: source/FaceLabAI_Android_23_2_1
         run: gradle :app:assembleDebug --no-daemon
       - name: Rename APK
-        run: cp source/FaceLabAI_Android_23_2_1/app/build/outputs/apk/debug/app-debug.apk FACE-LAB-PROPLUS-24.0-BETA-VISUAL-STUDIO.apk
+        run: cp source/FaceLabAI_Android_23_2_1/app/build/outputs/apk/debug/app-debug.apk FACE-LAB-PROPLUS-24.1-BETA-ACADEMY-STUDIO.apk
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FACE-LAB-PROPLUS-24.0-BETA-VISUAL-STUDIO
-          path: FACE-LAB-PROPLUS-24.0-BETA-VISUAL-STUDIO.apk
+          name: FACE-LAB-PROPLUS-24.1-BETA-ACADEMY-STUDIO
+          path: FACE-LAB-PROPLUS-24.1-BETA-ACADEMY-STUDIO.apk
           if-no-files-found: error
